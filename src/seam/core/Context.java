@@ -12,7 +12,6 @@ import mindustry.game.*;
 import mindustry.gen.*;
 import mindustry.io.SaveFileReader.*;
 import mindustry.net.*;
-import seam.gen.*;
 
 import java.lang.reflect.*;
 
@@ -153,6 +152,7 @@ public final class Context implements Disposable, AutoCloseable{
         public Prov<BlockIndexer> indexer = BlockIndexer::new;
         public Prov<Pathfinder> pathfinder = Pathfinder::new;
         public Prov<ControlPathfinder> controlPath = ControlPathfinder::new;
+        /** Keep default {@link FogControl} with {@code rules.fog = false} if blocks may be deconstructed; vanilla deconstruction calls {@link FogControl#isVisibleTile}. */
         public Prov<FogControl> fogControl = FogControl::new;
         public Prov<Logic> logic = Logic::new;
         /** Replaces native logic inside {@link #update(float)} while keeping clock and worker barriers. */

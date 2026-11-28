@@ -18,6 +18,7 @@ import seam.gen.*;
 
 /** Per-world camera and native renderer parts installed in {@link Core#camera} and {@link Vars#renderer}. */
 public final class WorldView{
+    private static final ObjectMap<Context, WorldView> views = new ObjectMap<>();
     private static Binding<Camera> cameras;
     private static Binding<Parts> parts;
 
@@ -29,6 +30,8 @@ public final class WorldView{
     public final Context world;
     /** World camera in world units; starts empty until positioned and sized. */
     public final Camera camera = new Camera();
+    /** Background clear color installed in {@link Vars#renderer} while this world is active. */
+    public final Color clearColor = new Color(0f, 0f, 0f, 1f);
     private final Mat projection = new Mat(), transform = new Mat(), identity = new Mat();
 
     private WorldView(Context world){
@@ -39,6 +42,12 @@ public final class WorldView{
     public static boolean attached(Context world){
         Scopes.checkThread();
         return cameras != null && cameras.isOwned(world);
+    }
+
+    /** @return attached view for {@code world}, or null if none is attached */
+    public static @Nullable WorldView of(Context world){
+        Scopes.checkThread();
+        return world == null ? null : views.get(world);
     }
 
     /** Gives a non-headless world its own camera and renderer state, replaying missed load events. Host thread only. */
@@ -52,6 +61,8 @@ public final class WorldView{
             cameras = new Binding<>(() -> Core.camera, value -> Core.camera = value);
             parts = new Binding<>(Parts::capture, Parts::install);
         }
+        WorldView view = new WorldView(world);
+        float initialScale = Mathf.clamp(Vars.renderer.getScale(), Vars.renderer.minScale(), Vars.renderer.maxScale());
         int[] registered = new int[2];
         Seq<AddedListener> addedListeners = new Seq<>();
         //constructors register load, map and tile listeners in the installed registry
@@ -73,11 +84,11 @@ public final class WorldView{
                 overlays = new OverlayRenderer();
                 lights = new LightRenderer();
                 parts = new Parts(blocks, fog, minimap, overlays, lights,
-                    0f, 0f, 0f, 1f, 0f, null, false, new Color(0f, 0f, 0f, 1f), new Vec2());
+                    0f, 0f, 0f, 1f, 0f, initialScale, initialScale, null, false, view.clearColor, new Vec2());
             }catch(Throwable error){
                 Throwable failure = Scopes.cleanup(error, () -> truncateEvents(beforeSizes));
                 var partial = new Parts(blocks, fog, minimap, overlays, lights,
-                    0f, 0f, 0f, 1f, 0f, null, false, new Color(0f, 0f, 0f, 1f), new Vec2());
+                    0f, 0f, 0f, 1f, 0f, initialScale, initialScale, null, false, view.clearColor, new Vec2());
                 Scopes.cleanup(failure, partial::release);
                 throw error;
             }
@@ -87,7 +98,6 @@ public final class WorldView{
             }
             return parts;
         });
-        WorldView view = new WorldView(world);
         boolean committed = false, createdInput = false;
         Throwable failure = null;
         try{
@@ -106,7 +116,11 @@ public final class WorldView{
                     throw error;
                 }
             });
-            world.own(owned::release);
+            views.put(world, view);
+            world.own(() -> {
+                views.remove(world);
+                owned.release();
+            });
             committed = true;
             return view;
         }catch(Throwable error){
@@ -115,6 +129,7 @@ public final class WorldView{
         }finally{
             if(!committed){
                 Throwable cleanup = failure;
+                views.remove(world);
                 if(createdInput) cleanup = Scopes.cleanup(cleanup, () -> WorldPlayer.releaseInput(world));
                 cleanup = Scopes.cleanup(cleanup, () -> cameras.inherit(world));
                 cleanup = Scopes.cleanup(cleanup, () -> parts.inherit(world));
@@ -148,7 +163,7 @@ public final class WorldView{
 
     private record AddedListener(Seq<Cons<?>> bucket, Cons<?> listener){}
 
-    /** Draws into the bound frame buffer (clearing it first) and restores batch projection, shader, blend and color state. */
+    /** Draws into the bound frame buffer (clearing it first) and restores batch state. Call outside {@code Draw.sort(true)} (e.g. {@link Trigger#preDraw}, {@link Trigger#postDraw}, or {@link Trigger#uiDrawEnd}). */
     public void draw(){
         world.run(this::drawFrame);
     }
@@ -170,6 +185,13 @@ public final class WorldView{
             Draw.shader();
             Draw.blend();
             Vars.renderer.draw();
+        }catch(IllegalArgumentException error){
+            if(error.getMessage() != null && error.getMessage().contains("sorting")){
+                throw new IllegalStateException("WorldView cannot draw while Draw.sort(true) is active; call from Trigger.preDraw, Trigger.postDraw, or Trigger.uiDrawEnd.", error);
+            }
+            Draw.discard();
+            Draw.sort(false);
+            throw error;
         }catch(Throwable error){
             Draw.discard();
             Draw.sort(false);
@@ -193,7 +215,7 @@ public final class WorldView{
         final MinimapRenderer minimap;
         final OverlayRenderer overlays;
         final LightRenderer lights;
-        final float shakeIntensity, shakeReduction, shakeTime, weatherAlpha, landTime;
+        final float shakeIntensity, shakeReduction, shakeTime, weatherAlpha, landTime, camerascale, targetscale;
         final @Nullable LaunchAnimator launchAnimator;
         final boolean launching;
         final Color clearColor;
@@ -202,7 +224,8 @@ public final class WorldView{
 
         Parts(BlockRenderer blocks, FogRenderer fog, MinimapRenderer minimap, OverlayRenderer overlays, LightRenderer lights,
               float shakeIntensity, float shakeReduction, float shakeTime, float weatherAlpha, float landTime,
-              @Nullable LaunchAnimator launchAnimator, boolean launching, Color clearColor, Vec2 camShakeOffset){
+              float camerascale, float targetscale, @Nullable LaunchAnimator launchAnimator, boolean launching,
+              Color clearColor, Vec2 camShakeOffset){
             this.blocks = blocks;
             this.fog = fog;
             this.minimap = minimap;
@@ -213,6 +236,8 @@ public final class WorldView{
             this.shakeTime = shakeTime;
             this.weatherAlpha = weatherAlpha;
             this.landTime = landTime;
+            this.camerascale = camerascale;
+            this.targetscale = targetscale;
             this.launchAnimator = launchAnimator;
             this.launching = launching;
             this.clearColor = clearColor;
@@ -222,7 +247,7 @@ public final class WorldView{
         static Parts capture(){
             var r = Vars.renderer;
             return new Parts(r.blocks, r.fog, r.minimap, r.overlays, r.lights, r.shakeIntensity, r.shakeReduction, r.shakeTime,
-                r.weatherAlpha, r.landTime, Engine.rendererLaunchAnimator(r), Engine.rendererLaunching(r),
+                r.weatherAlpha, r.landTime, r.camerascale, r.targetscale, Engine.rendererLaunchAnimator(r), Engine.rendererLaunching(r),
                 Engine.rendererClearColor(r), Engine.rendererCamShakeOffset(r));
         }
 
@@ -238,6 +263,8 @@ public final class WorldView{
             r.shakeTime = shakeTime;
             r.weatherAlpha = weatherAlpha;
             r.landTime = landTime;
+            r.camerascale = camerascale;
+            r.targetscale = targetscale;
             Engine.rendererSetLaunchAnimator(r, launchAnimator);
             Engine.rendererSetLaunching(r, launching);
             Engine.rendererSetClearColor(r, clearColor);
