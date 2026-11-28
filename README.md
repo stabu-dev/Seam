@@ -1,7 +1,7 @@
 <div align="center">
   <img src=".github/banner.webp" alt="Seam Banner" width="960" />
   <h2>
-    Seam Beta 1.0&nbsp;
+    Seam Beta 1.1&nbsp;
     <a href="https://github.com/Anuken/Mindustry/releases/tag/v160.8"><img src="https://img.shields.io/badge/Mindustry-v160.8-2ea44f" alt="Mindustry v160.8" /></a>
     <a href="https://github.com/stabu-dev/Seam/actions/workflows/build.yml"><img src="https://github.com/stabu-dev/Seam/actions/workflows/build.yml/badge.svg" alt="Build" /></a>
     <a href="https://github.com/stabu-dev/Seam/stargazers"><img src="https://img.shields.io/github/stars/stabu-dev/Seam?style=flat" alt="GitHub stars" /></a>
@@ -20,7 +20,7 @@ Mindustry keeps the active map in static globals (`Vars.world`, `Vars.state`, `G
 | Package | Main classes | Role |
 | --- | --- | --- |
 | `seam.core` | `Context`, `Lifetime`, `Binding`, `Deferred`, `Subscriptions`, `Physics`, `Scopes` | Required core: isolated worlds, disposal, per-world static slots, timer/post routing, event snapshots, physics detach. |
-| `seam.client` | `WorldView`, `WorldSound`, `WorldScene`, `WorldPlayer` | Optional per-world camera and renderer, pooled sound bus, Arc UI scene, and local player/control state. |
+| `seam.client` | `WorldView`, `WorldFocus`, `WorldSound`, `WorldScene`, `WorldPlayer` | Optional per-world camera and renderer, fullscreen focus switching, pooled sound bus, Arc UI scene, and local player/control state. |
 | `seam.io` | `WorldIO`, `WorldStore` | Optional uncompressed MSAV serialization, pre-validated host loading, and child worlds embedded in parent saves. |
 | `seam.net` | `EntitySync` | Optional non-player sync entity and building codecs, replica interpolation, and ID retirement. |
 | `seam.campaign` | `CampaignProfile`, `CampaignResearch`, `CampaignSaves` | Optional isolated campaign profiles, tech trees, and per-world save catalogs. |
@@ -48,15 +48,15 @@ repositories{
 }
 
 dependencies{
-    compileOnly("com.github.stabu-dev:Seam:v1.0-beta")
+    compileOnly("com.github.stabu-dev:Seam:v1.1-beta")
     //when using mavenLocal():
-    //compileOnly("com.github.stabu-dev:Seam:1.0-beta")
+    //compileOnly("com.github.stabu-dev:Seam:1.1-beta")
 }
 ```
 
 ## Example
 
-A 3x3 bunker block with a live 16x16 room inside: stepped in `updateTile()`, rendered onto the block via `WorldView`, units moved in and out with `Physics.remove`, and saved inside the host `.msav` through `WorldStore`.
+A 3x3 bunker block with a live 16x16 room inside: stepped in `updateTile()`, rendered to an FBO in `Trigger.preDraw` via `WorldView`, entered and exited with `WorldFocus` + `WorldPlayer`, units transferred with `Physics.remove`, and saved inside the host `.msav` through `WorldStore`.
 
 <details>
 <summary><b>Bunker block with a live interior</b></summary>
@@ -64,14 +64,20 @@ A 3x3 bunker block with a live 16x16 room inside: stepped in `updateTile()`, ren
 ```java
 package example;
 
+import arc.*;
 import arc.graphics.*;
 import arc.graphics.g2d.*;
 import arc.graphics.gl.*;
+import arc.input.*;
 import arc.scene.ui.layout.*;
+import arc.struct.*;
 import arc.util.*;
 import mindustry.*;
 import mindustry.content.*;
+import mindustry.core.*;
+import mindustry.entities.*;
 import mindustry.game.*;
+import mindustry.game.EventType.*;
 import mindustry.gen.*;
 import mindustry.mod.*;
 import mindustry.type.*;
@@ -83,23 +89,35 @@ import seam.io.*;
 public class BunkerMod extends Mod{
     public static WorldStore interiors;
     public static Block bunker;
+    static final Seq<BunkerBlock.BunkerBuild> active = new Seq<>(false);
+    static final Blending premul = new Blending(Gl.one, Gl.oneMinusSrcAlpha, Gl.one, Gl.oneMinusSrcAlpha);
 
     @Override
     public void init(){
         interiors = new WorldStore("example-bunkers", Context::closeLater);
+        interiors.configure = (key, config) -> config.headless = Vars.headless;
+        interiors.afterRead = worlds -> worlds.each((key, world) -> {
+            int pos = Strings.parseInt(key, -1);
+            if(pos >= 0 && Vars.world.build(pos) instanceof BunkerBlock.BunkerBuild b) b.attachInterior(world);
+        });
 
-        interiors.configure = (key, config) -> {
-            config.headless = Vars.headless;
-            config.fogControl = () -> null;
-        };
+        Events.on(ResetEvent.class, e -> active.clear());
 
-        interiors.afterRead = worlds -> {
-            worlds.each((key, world) -> {
-                if(Vars.world.build(Integer.parseInt(key)) instanceof BunkerBlock.BunkerBuild build){
-                    build.attachInterior(world);
-                }
-            });
-        };
+        //render thumbnails outside Draw.sort(true)
+        Events.run(Trigger.preDraw, () -> {
+            if(Vars.headless || !Vars.state.isGame()) return;
+            for(BunkerBlock.BunkerBuild b : active){
+                if(!WorldFocus.isFocused(b.interior)) b.renderThumbnail();
+            }
+        });
+
+        Events.run(Trigger.update, () -> {
+            Context focused = WorldFocus.current();
+            if(focused != null && Core.input.keyTap(KeyCode.f8) && !Core.scene.hasKeyboard()){
+                BunkerBlock.BunkerBuild b = active.find(x -> x.interior == focused);
+                if(b != null) b.exitFocus(); else WorldFocus.set(null);
+            }
+        });
     }
 
     @Override
@@ -112,7 +130,40 @@ public class BunkerMod extends Mod{
         }};
     }
 
+    public static void transferUnit(@Nullable Context from, @Nullable Context to, Unit unit, float x, float y){
+        if(unit == null || unit.dead() || from == to) return;
+        boolean[] wasPlayer = {false};
+        Runnable detach = () -> {
+            wasPlayer[0] = unit.isPlayer() && unit.getPlayer() == Vars.player;
+            if(unit.isPlayer()) unit.getPlayer().clearUnit();
+            unit.clearBuilding();
+            Physics.remove(unit);
+            if(unit.isAdded()) unit.remove();
+            if(unit.trail != null) unit.trail.clear();
+        };
+        Runnable attach = () -> {
+            unit.id(EntityGroup.nextId());
+            unit.set(x, y);
+            unit.vel.setZero();
+            unit.updateLastPosition();
+            boolean prev = unit.spawnedByCore();
+            unit.spawnedByCore(true);
+            try{ unit.add(); } finally{ unit.spawnedByCore(prev); }
+            if(wasPlayer[0] && Vars.player != null){
+                Vars.player.team(unit.team);
+                if(!Vars.player.isAdded()) Vars.player.add();
+                Vars.player.unit(unit);
+                Vars.player.set(x, y);
+                if(Core.camera != null) Core.camera.position.set(x, y);
+            }
+        };
+        if(from == null) detach.run(); else from.run(detach);
+        if(to == null) attach.run(); else to.run(attach);
+    }
+
     public static class BunkerBlock extends Block{
+        public static final int room = 16;
+
         public BunkerBlock(String name){
             super(name);
             buildType = BunkerBuild::new;
@@ -121,110 +172,120 @@ public class BunkerMod extends Mod{
         public class BunkerBuild extends Building{
             public @Nullable Context interior;
             public @Nullable WorldView view;
+            public @Nullable Player innerPlayer;
             public @Nullable FrameBuffer fbo;
 
             @Override
             public void placed(){
                 super.placed();
-                Context world = new Context(config -> {
-                    config.headless = Vars.headless;
-                    config.fogControl = () -> null;
-                    config.after = ctx -> Vars.state.rules.fog = false;
-                });
-
+                if(interior != null || Context.current() != null) return;
+                Context world = new Context(config -> config.headless = Vars.headless);
                 world.run(() -> {
-                    Vars.world.resize(16, 16);
-                    for(int tx = 0; tx < 16; tx++){
-                        for(int ty = 0; ty < 16; ty++){
-                            Tile t = Vars.world.tile(tx, ty);
-                            t.setFloor(Blocks.metalFloor.asFloor());
-                            if(tx == 0 || ty == 0 || tx == 15 || ty == 15) t.setBlock(Blocks.copperWall);
+                    Vars.world.loadGenerator(room, room, tiles -> {
+                        tiles.fill();
+                        for(int tx = 0; tx < room; tx++){
+                            for(int ty = 0; ty < room; ty++){
+                                Tile t = tiles.getn(tx, ty);
+                                t.setFloor(Blocks.metalFloor.asFloor());
+                                if(tx == 0 || ty == 0 || tx == room - 1 || ty == room - 1) t.setBlock(Blocks.copperWall, team);
+                            }
                         }
-                    }
-                    Vars.world.tile(8, 8).setBlock(Blocks.coreShard, team);
+                    });
+                    Vars.logic.play();
                     Vars.state.set(GameState.State.playing);
+                    Vars.state.teams.updateTeamStats();
                 });
-
                 interiors.put(String.valueOf(pos()), world);
                 attachInterior(world);
             }
 
             public void attachInterior(Context world){
                 interior = world;
+                Rules hostRules = Vars.state.rules;
+                world.run(() -> {
+                    Rules r = hostRules.copy();
+                    r.fog = false;
+                    r.borderDarkness = false;
+                    Vars.state.rules = r;
+                });
+                if(!active.contains(this, true)) active.add(this);
                 if(!Vars.headless){
                     view = WorldView.attach(world);
+                    view.clearColor.set(0f, 0f, 0f, 0f);
+                    world.run(() -> Vars.renderer.updateAllDarkness());
+                    innerPlayer = WorldPlayer.attach(world);
+                    innerPlayer.team(team);
                     fbo = world.own(new FrameBuffer(256, 256));
-                    world.run(() -> {
-                        view.camera.position.set(Vars.world.unitWidth() / 2f, Vars.world.unitHeight() / 2f);
-                        view.camera.resize(Vars.world.unitWidth(), Vars.world.unitHeight());
-                    });
+                    resetThumbnailCamera();
                 }
+            }
+
+            void resetThumbnailCamera(){
+                if(view == null || interior == null || !Scopes.isReady(interior)) return;
+                float side = room * Vars.tilesize, c = (room - 1) * Vars.tilesize / 2f;
+                interior.run(() -> { view.camera.position.set(c, c); view.camera.resize(side, side); });
+            }
+
+            public void renderThumbnail(){
+                if(view == null || fbo == null || interior == null || !Scopes.isReady(interior)) return;
+                resetThumbnailCamera();
+                Draw.flush();
+                fbo.begin(Color.clear);
+                try{ view.tryDraw(); Draw.flush(); } finally{ fbo.end(); }
+            }
+
+            public void enterFocus(){
+                if(interior == null || view == null || !Scopes.isReady(interior)) return;
+                float c = (room - 1) * Vars.tilesize / 2f;
+                Unit u = Vars.player != null && !Vars.player.dead() ? Vars.player.unit() : null;
+                if(u != null) transferUnit(null, interior, u, c, c);
+                interior.run(() -> {
+                    if(innerPlayer != null && !innerPlayer.isAdded()) innerPlayer.add();
+                    view.camera.position.set(c, c);
+                    Vars.renderer.camerascale = Vars.renderer.targetscale = 4f;
+                });
+                WorldFocus.set(interior);
+            }
+
+            public void exitFocus(){
+                if(interior == null) return;
+                Unit u = Scopes.isReady(interior) ? interior.get(() -> Vars.player != null && !Vars.player.dead() ? Vars.player.unit() : null) : null;
+                if(u != null) transferUnit(interior, null, u, x, y - size * Vars.tilesize);
+                WorldFocus.set(null);
+                if(innerPlayer != null && Scopes.isReady(interior)) interior.run(() -> { innerPlayer.clearUnit(); innerPlayer.remove(); });
+                resetThumbnailCamera();
             }
 
             @Override
             public void updateTile(){
-                if(interior != null){
-                    //skip a frame rather than stalling if host async work is still running
-                    interior.tryUpdate(Time.delta);
-                }
+                if(interior != null && Scopes.isReady(interior)) interior.tryUpdate(Time.delta);
             }
 
             @Override
             public void draw(){
                 super.draw();
-                if(view == null || fbo == null) return;
-
-                fbo.begin(Color.clear);
-                view.draw();
-                fbo.end();
-
+                if(fbo == null || fbo.isDisposed()) return;
                 float drawSize = size * Vars.tilesize - 4f;
+                Blending prev = Draw.getBlend();
+                Draw.blend(premul);
                 Draw.rect(Draw.wrap(fbo.getTexture()), x, y, drawSize, -drawSize);
+                Draw.blend(prev);
             }
 
             @Override
             public void buildConfiguration(Table table){
-                table.button(Icon.download, () -> {
-                    Unit unit = Vars.player.unit();
-                    if(interior == null || unit == null || unit.dead) return;
-
-                    //detach physics before remove so the host quadtree doesn't hold stale refs
-                    Physics.remove(unit);
-                    unit.remove();
-
-                    interior.run(() -> {
-                        unit.set(Vars.world.unitWidth() / 2f, Vars.world.unitHeight() / 2f);
-                        unit.add();
-                    });
-                }).size(40f);
-
-                table.button(Icon.upload, () -> {
-                    if(interior == null) return;
-
-                    Unit returning = interior.get(() -> {
-                        Unit found = Groups.unit.first();
-                        if(found == null) return null;
-                        Physics.remove(found);
-                        found.remove();
-                        return found;
-                    });
-
-                    if(returning != null){
-                        returning.set(x, y - size * Vars.tilesize);
-                        returning.add();
-                    }
-                }).size(40f);
+                table.button(Icon.eye, this::enterFocus).size(40f).tooltip("Enter (F8 to exit)");
             }
 
             @Override
             public void onRemoved(){
                 super.onRemoved();
+                active.remove(this, true);
                 if(interior != null){
+                    if(WorldFocus.isFocused(interior)) exitFocus();
                     interiors.remove(String.valueOf(pos()));
                     interior.closeLater();
-                    interior = null;
-                    view = null;
-                    fbo = null;
+                    interior = null; view = null; innerPlayer = null; fbo = null;
                 }
             }
         }
@@ -331,7 +392,7 @@ If your mod creates timers very early during init, call `Context.initHooks()` be
 <details>
 <summary><b>Client rendering, audio, UI, and player (<code>seam.client</code>)</b></summary>
 
-Child worlds are headless by default (`config.headless = true`). For a world you want to render or interact with, set `config.headless = false` and attach only the client pieces you need. All four classes are host-thread only and expose a static `attached(Context)` check.
+Child worlds are headless by default (`config.headless = true`). For a world you want to render or interact with, set `config.headless = false` and attach only the client pieces you need. All client classes are host-thread only and expose a static `attached(Context)` check (except `WorldFocus`, which tracks the active fullscreen world).
 
 ```java
 import arc.scene.ui.*;
@@ -348,7 +409,8 @@ world.run(() -> sound.addAmbientSource(myAmbient));
 scene.run(() -> new Dialog("Bunker Controls").show());
 ```
 
-- **`WorldView`** isolates `Core.camera` and the `Vars.renderer` sub-renderers (`BlockRenderer`, `FogRenderer`, `MinimapRenderer`, `OverlayRenderer`, `LightRenderer`). The camera starts empty until positioned and sized. On `attach`, it replays missed `ClientLoadEvent` and `WorldLoadEvent` listeners so attaching after map load works cleanly. `draw()` clears the bound FBO, draws the world, and restores batch projection, transform, shader, blend state, color, draw layer, and scale; `tryDraw()` returns `false` without clearing or drawing if pending async work would block. GPU buffers and caches are released automatically on context disposal.
+- **`WorldView`** isolates `Core.camera`, `camerascale` / `targetscale`, `clearColor`, and the `Vars.renderer` sub-renderers (`BlockRenderer`, `FogRenderer`, `MinimapRenderer`, `OverlayRenderer`, `LightRenderer`). Use `WorldView.of(world)` to look up an attached view, and set `view.clearColor.set(0f, 0f, 0f, 0f)` for transparent FBO rendering. On `attach`, it replays missed `ClientLoadEvent` and `WorldLoadEvent` listeners so attaching after map load works cleanly. Call `draw()` / `tryDraw()` outside `Draw.sort(true)` (e.g., `Trigger.preDraw`, `Trigger.postDraw`, or `Trigger.uiDrawEnd`). GPU buffers and caches are released automatically on context disposal.
+- **`WorldFocus`** switches full-screen rendering, camera, HUD, and input (`FocusMultiplexer`) to a displayed child world that has `WorldView` and `WorldPlayer` attached (`WorldFocus.set(world)` / `WorldFocus.set(null)`), with `WorldFocus.current()`, `WorldFocus.isFocused(world)`, `WorldFocus.onChange(...)`, and `WorldFocus.onBeforeRender(...)` hooks.
 - **`WorldSound`** gives a non-headless world an isolated audio bus for looping and ambient sounds while music and UI sounds remain on the host. It hooks `Trigger.update` and `ResetEvent` inside the world (you can also call `sound.update()` manually on the main thread) and pools instances across world lifecycles so native OpenAL filter allocations stay bounded.
 - **`WorldScene`** wraps an Arc `Scene` and `InputProcessor`, loads UI styles inside the world, and enters the world around `run`, `get`, `draw`, and input callbacks.
 - **`WorldPlayer`** isolates `Vars.player`, `controlledType`, and `controlGroups` so a displayed world has its own unit selection and control instead of borrowing the host player.
