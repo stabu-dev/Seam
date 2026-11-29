@@ -129,16 +129,35 @@ publishing.publications.register<MavenPublication>("maven"){
     from(components["java"])
 }
 
-val client = gradle.sharedServices.registerIfAbsent(MindustryClientPlugin.serviceName, MindustryClientService::class.java){}
+val runDataDir = layout.projectDirectory.dir("run/data")
+val installClient = tasks.named<InstallClientTask>("installClient")
+
 val install = tasks.register<Copy>("install"){
-    description = "Installs Seam into the detected client's mods directory."
-    usesService(client)
+    description = "Installs Seam into the isolated local client's mods directory."
     from(tasks.jar)
-    into(client.map{ it.detected.modsDirectory })
+    into(runDataDir.dir("mods"))
 }
 
-tasks.withType<RunClientTask>().configureEach{
-    dependsOn(install)
+val runLocal = tasks.register<JavaExec>("runLocal"){
+    group = "application"
+    description = "Installs Seam and runs an isolated local Mindustry client in run/data."
+    dependsOn(install, installClient)
+    mainClass.set("mindustry.desktop.DesktopLauncher")
+    classpath(installClient.flatMap{ it.clientFile })
+    jvmArgs(
+        "-Dhttps.protocols=TLSv1.2,TLSv1.1,TLSv1",
+        "--enable-native-access=ALL-UNNAMED",
+        "-Dmindustry.data.dir=${runDataDir.asFile.absolutePath}"
+    )
+    environment("MINDUSTRY_DATA_DIR", runDataDir.asFile.absolutePath)
+    doFirst{
+        runDataDir.asFile.mkdirs()
+    }
+}
+
+tasks.named<RunClientTask>("run"){
+    enabled = false
+    dependsOn(runLocal)
 }
 
 tasks.check{

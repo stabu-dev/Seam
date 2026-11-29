@@ -56,7 +56,7 @@ dependencies{
 
 ## Example
 
-A 3x3 bunker block with a live 16x16 room inside: stepped in `updateTile()`, rendered to an FBO in `Trigger.preDraw` via `WorldView`, entered and exited with `WorldFocus` + `WorldPlayer`, units transferred with `Physics.remove`, and saved inside the host `.msav` through `WorldStore`.
+A 3x3 bunker block with a live 16x16 interior.
 
 <details>
 <summary><b>Bunker block with a live interior</b></summary>
@@ -65,20 +65,24 @@ A 3x3 bunker block with a live 16x16 room inside: stepped in `updateTile()`, ren
 package example;
 
 import arc.*;
+import arc.func.*;
 import arc.graphics.*;
 import arc.graphics.g2d.*;
 import arc.graphics.gl.*;
-import arc.input.*;
+import arc.math.*;
 import arc.scene.ui.layout.*;
 import arc.struct.*;
 import arc.util.*;
 import mindustry.*;
+import mindustry.ai.types.*;
 import mindustry.content.*;
 import mindustry.core.*;
 import mindustry.entities.*;
+import mindustry.entities.units.*;
 import mindustry.game.*;
 import mindustry.game.EventType.*;
 import mindustry.gen.*;
+import mindustry.graphics.*;
 import mindustry.mod.*;
 import mindustry.type.*;
 import mindustry.world.*;
@@ -87,36 +91,90 @@ import seam.core.*;
 import seam.io.*;
 
 public class BunkerMod extends Mod{
+    static final int room = 16;
+    static final float roomCenter = (room + 1) * Vars.tilesize / 2f, roomUnits = room * Vars.tilesize, previewMargin = 16f;
+    static final Blending premul = new Blending(Gl.one, Gl.oneMinusSrcAlpha, Gl.one, Gl.oneMinusSrcAlpha);
+    static final OverlayRenderer silentOverlays = new OverlayRenderer(){
+        @Override public void drawBottom(){}
+        @Override public void drawTop(){}
+    };
+
     public static WorldStore interiors;
     public static Block bunker;
+
     static final Seq<BunkerBlock.BunkerBuild> active = new Seq<>(false);
-    static final Blending premul = new Blending(Gl.one, Gl.oneMinusSrcAlpha, Gl.one, Gl.oneMinusSrcAlpha);
+    static final Seq<Runnable> hostQueue = new Seq<>();
+    static final ObjectSet<Context> focusChain = new ObjectSet<>();
+    static final Camera backdropCam = new Camera();
+    static final Mat backdropProj = new Mat();
+
+    static @Nullable FrameBuffer underA, underB, overA, overB, underTex, overTex, activeUnder, activeOver;
+    static @Nullable Context drawingAncestor;
+    static boolean capturingBackdrop, splittingHost, switchedToOver, syncingPause;
+
+    //lifecycle & events
 
     @Override
     public void init(){
         interiors = new WorldStore("example-bunkers", Context::closeLater);
-        interiors.configure = (key, config) -> config.headless = Vars.headless;
-        interiors.afterRead = worlds -> worlds.each((key, world) -> {
-            int pos = Strings.parseInt(key, -1);
-            if(pos >= 0 && Vars.world.build(pos) instanceof BunkerBlock.BunkerBuild b) b.attachInterior(world);
+        interiors.configure = (key, cfg) -> cfg.headless = Vars.headless;
+        interiors.afterRead = worlds -> {
+            //sort by '/' depth so parent bunkers attach before nested children
+            Seq<String> keys = worlds.orderedKeys().copy();
+            keys.sort((a, b) -> Integer.compare(Strings.count(a, '/'), Strings.count(b, '/')));
+            for(String key : keys){
+                int slash = key.lastIndexOf('/'), pos = Strings.parseInt(slash < 0 ? key : key.substring(slash + 1), -1);
+                if(pos < 0) continue;
+                Context parent = slash < 0 ? null : worlds.get(key.substring(0, slash));
+                if(slash >= 0 && (parent == null || !Scopes.isReady(parent))) continue;
+                BunkerBlock.BunkerBuild b = parent == null
+                    ? (Vars.world.build(pos) instanceof BunkerBlock.BunkerBuild x ? x : null)
+                    : parent.get(() -> Vars.world.build(pos) instanceof BunkerBlock.BunkerBuild x ? x : null);
+                if(b != null){ b.parentWorld = parent; b.registeredKey = key; b.attachInterior(worlds.get(key)); }
+            }
+        };
+
+        Events.on(ResetEvent.class, e -> { hostQueue.clear(); focusChain.clear(); active.clear(); });
+        Events.on(StateChangeEvent.class, BunkerMod::onStateChange);
+        Events.run(Trigger.update, BunkerMod::flushHostQueue);
+        Events.run(Trigger.afterGameUpdate, () -> { if(Vars.state.isPlaying() && !active.isEmpty()) syncSharedTeamCounts(); });
+
+        //split host rendering at blockOver so outer units/bullets/effects draw above the focused bunker
+        Events.run(Trigger.draw, () -> {
+            if(capturingBackdrop && activeOver != null && splittingHost) Draw.draw(Layer.blockOver + 0.5f, BunkerMod::switchBackdropToOver);
         });
 
-        Events.on(ResetEvent.class, e -> active.clear());
-
-        //render thumbnails outside Draw.sort(true)
+        //render thumbnails in Trigger.preDraw (WorldView.draw() cannot run while Draw.sort(true) is active)
         Events.run(Trigger.preDraw, () -> {
-            if(Vars.headless || !Vars.state.isGame()) return;
+            if(Vars.headless || !Vars.state.isGame() || capturingBackdrop) return;
             for(BunkerBlock.BunkerBuild b : active){
-                if(!WorldFocus.isFocused(b.interior)) b.renderThumbnail();
+                if((b.parentWorld == null || !WorldPlayer.attached(b.parentWorld)) && !WorldFocus.isFocused(b.interior)) b.renderInterior();
             }
         });
 
-        Events.run(Trigger.update, () -> {
-            Context focused = WorldFocus.current();
-            if(focused != null && Core.input.keyTap(KeyCode.f8) && !Core.scene.hasKeyboard()){
-                BunkerBlock.BunkerBuild b = active.find(x -> x.interior == focused);
-                if(b != null) b.exitFocus(); else WorldFocus.set(null);
+        Events.on(ClientLoadEvent.class, e -> {
+            if(Vars.ui == null || Vars.ui.hudGroup == null) return;
+            Vars.ui.hudGroup.fill(t -> {
+                t.top().marginTop(70f);
+                t.visible(() -> WorldFocus.current() != null && Vars.state.isGame());
+                t.button("Exit Bunker", Icon.exit, BunkerMod::exitFocused).size(180f, 44f);
+            });
+        });
+
+        WorldFocus.onChange((prev, next) -> {
+            if(prev != null){ BunkerBlock.BunkerBuild pb = findBuild(prev); if(pb != null) pb.onFocusExit(); }
+            if(next != null){ BunkerBlock.BunkerBuild nb = findBuild(next); if(nb != null) nb.onFocusEnter(); }
+            focusChain.clear();
+            for(Context c = next; c != null && focusChain.size < 16; ){
+                focusChain.add(c);
+                BunkerBlock.BunkerBuild b = findBuild(c);
+                c = b == null ? null : b.parentWorld;
             }
+        });
+
+        WorldFocus.onBeforeRender(focused -> {
+            flushHostQueue();
+            if(!Vars.headless && Vars.state.isGame() && Scopes.isReady(focused)) captureBackdropChain(focused);
         });
     }
 
@@ -124,169 +182,461 @@ public class BunkerMod extends Mod{
     public void loadContent(){
         bunker = new BunkerBlock("bunker"){{
             requirements(Category.effect, ItemStack.with(Items.copper, 50));
-            size = 3;
-            update = true;
-            configurable = true;
+            size = 3; health = 450; update = true; solid = true; configurable = true;
         }};
     }
 
-    public static void transferUnit(@Nullable Context from, @Nullable Context to, Unit unit, float x, float y){
-        if(unit == null || unit.dead() || from == to) return;
+    //defer work to host scope (Core.app.post inside a child world routes back into that child world)
+    static void postHost(Runnable task){ hostQueue.add(task); }
+    static void flushHostQueue(){
+        if(hostQueue.isEmpty()) return;
+        Seq<Runnable> copy = hostQueue.copy();
+        hostQueue.clear();
+        copy.each(Runnable::run);
+    }
+
+    static @Nullable BunkerBlock.BunkerBuild findBuild(Context w){ return active.find(b -> b.interior == w); }
+    static boolean isFocusable(@Nullable Context w){ return w != null && Scopes.isReady(w) && WorldView.attached(w) && WorldPlayer.attached(w); }
+    static @Nullable Unit currentUnit(@Nullable Context w){
+        Prov<Unit> read = () -> Vars.player != null && !Vars.player.dead() ? Vars.player.unit() : null;
+        return w == null ? read.get() : (Scopes.isReady(w) ? w.get(read) : null);
+    }
+
+    static void exitFocused(){
+        Context cur = WorldFocus.current();
+        if(cur == null) return;
+        BunkerBlock.BunkerBuild b = findBuild(cur);
+        if(b != null) b.exitFocus(); else WorldFocus.clear();
+    }
+
+    //event-driven shared pause across host and all bunkers (handles Space and Esc/UI pause dialogs)
+    static void onStateChange(StateChangeEvent e){
+        if(syncingPause || (e.to != GameState.State.playing && e.to != GameState.State.paused)) return;
+        GameState.State to = e.to;
+        postHost(() -> {
+            syncingPause = true;
+            try{
+                if(Vars.state.isGame() && Vars.state.getState() != to) Vars.state.set(to);
+                for(BunkerBlock.BunkerBuild b : active){
+                    if(b.interior != null && Scopes.isReady(b.interior)){
+                        b.interior.run(() -> { if(Vars.state.getState() != to) Vars.state.set(to); });
+                    }
+                }
+            }finally{ syncingPause = false; }
+        });
+    }
+
+    //two-layer outer-world backdrop
+
+    static void switchBackdropToOver(){
+        if(activeUnder == null || activeOver == null || switchedToOver) return;
+        Draw.flush();
+        int sw = activeUnder.getWidth(), sh = activeUnder.getHeight();
+        backdropProj.set(Draw.proj());
+        try{
+            Draw.proj(0f, 0f, sw, sh);
+            Draw.color(0f, 0f, 0f, 0.22f);
+            Fill.rect(sw / 2f, sh / 2f, sw, sh);
+            Draw.flush();
+        }finally{ Draw.proj(backdropProj); Draw.reset(); }
+        activeUnder.end();
+        activeOver.begin(Color.clear);
+        switchedToOver = true;
+    }
+
+    static void drawBackdrop(FrameBuffer fbo, boolean over){
+        if(fbo == null || fbo.isDisposed() || Core.camera == null) return;
+        fbo.getTexture().setFilter(Texture.TextureFilter.linear);
+        float prevZ = Draw.z();
+        Blending prev = Draw.getBlend();
+        Draw.z(over ? Layer.effect + 5f : Layer.floor - 1f);
+        if(over) Draw.blend(premul);
+        Draw.color(Color.white);
+        Draw.rect(Draw.wrap(fbo.getTexture()), Core.camera.position.x, Core.camera.position.y, Core.camera.width, -Core.camera.height);
+        if(over) Draw.blend(prev);
+        Draw.z(prevZ);
+        Draw.reset();
+    }
+
+    //temporarily hide overlays and bloom so offscreen FBO captures preserve clean transparent alpha
+    static void renderWithoutBloom(Runnable draw){
+        OverlayRenderer prevOv = Vars.renderer.overlays;
+        Bloom prevBloom = Vars.renderer.bloom;
+        Reflect.set(Renderer.class, Vars.renderer, "overlays", silentOverlays);
+        Vars.renderer.bloom = null;
+        try{ draw.run(); }
+        finally{ Vars.renderer.bloom = prevBloom; Reflect.set(Renderer.class, Vars.renderer, "overlays", prevOv); }
+    }
+
+    record Pass(@Nullable Context world, float x, float y, float w, float h){}
+
+    static void captureBackdropChain(Context focused){
+        BunkerBlock.BunkerBuild fb = findBuild(focused);
+        if(fb == null || fb.view == null) return;
+        int sw = Math.max(1, Core.graphics.getWidth()), sh = Math.max(1, Core.graphics.getHeight());
+        underA = ensureFbo(underA, sw, sh); underB = ensureFbo(underB, sw, sh);
+        overA = ensureFbo(overA, sw, sh); overB = ensureFbo(overB, sw, sh);
+
+        //onBeforeRender runs before Renderer.update(), so predict this frame's lerped camera scale to avoid 1-frame zoom lag
+        float scale = focused.get(() -> {
+            float target = Mathf.clamp(Vars.renderer.targetscale, Vars.renderer.minScale(), Vars.renderer.maxScale());
+            float s = Mathf.lerpDelta(Vars.renderer.camerascale, target, 0.1f);
+            return Math.max(0.01f, Mathf.equal(s, target, 0.001f) ? target : s);
+        });
+
+        float cx = fb.view.camera.position.x, cy = fb.view.camera.position.y, cw = sw / scale, ch = sh / scale;
+        Seq<Pass> chain = new Seq<>();
+        for(BunkerBlock.BunkerBuild cur = fb; cur != null && chain.size < 16; ){
+            float ratio = (cur.block.size * Vars.tilesize) / roomUnits;
+            cx = cur.x + (cx - roomCenter) * ratio; cy = cur.y + (cy - roomCenter) * ratio;
+            cw *= ratio; ch *= ratio;
+            chain.add(new Pass(cur.parentWorld, cx, cy, cw, ch));
+            cur = cur.parentWorld == null ? null : findBuild(cur.parentWorld);
+        }
+
+        FrameBuffer wUnder = underA, wOver = overA, pUnder = null, pOver = null;
+        Mat prevProj = new Mat(Draw.proj());
+        capturingBackdrop = true; underTex = null; overTex = null;
+        try{
+            for(int i = chain.size - 1; i >= 0; i--){
+                Pass p = chain.get(i);
+                underTex = pUnder; overTex = pOver;
+                drawingAncestor = p.world; splittingHost = p.world == null;
+                activeUnder = wUnder; activeOver = wOver; switchedToOver = false;
+
+                Draw.flush();
+                wUnder.begin(Color.black);
+                try{
+                    if(p.world == null){
+                        Camera prevCam = Core.camera;
+                        backdropCam.position.set(p.x, p.y); backdropCam.resize(p.w, p.h);
+                        try{ Core.camera = backdropCam; renderWithoutBloom(Vars.renderer::draw); Draw.flush(); }
+                        finally{ Core.camera = prevCam; }
+                    }else if(Scopes.isReady(p.world)){
+                        WorldView pv = WorldView.of(p.world);
+                        if(pv == null) continue;
+                        float ox = pv.camera.position.x, oy = pv.camera.position.y, ow = pv.camera.width, oh = pv.camera.height;
+                        try{
+                            pv.camera.position.set(p.x, p.y); pv.camera.resize(p.w, p.h);
+                            p.world.run(() -> renderWithoutBloom(pv::draw));
+                            Draw.flush();
+                        }finally{ pv.camera.position.set(ox, oy); pv.camera.resize(ow, oh); }
+                    }
+                }finally{
+                    if(switchedToOver) wOver.end(); else wUnder.end();
+                    activeUnder = null; activeOver = null;
+                }
+
+                pUnder = wUnder; pOver = switchedToOver ? wOver : null; switchedToOver = false;
+                wUnder = (wUnder == underA) ? underB : underA; wOver = (wOver == overA) ? overB : overA;
+            }
+        }finally{
+            drawingAncestor = null; splittingHost = false; capturingBackdrop = false;
+            Draw.proj(prevProj); Draw.reset();
+        }
+        underTex = pUnder; overTex = pOver;
+    }
+
+    static FrameBuffer ensureFbo(@Nullable FrameBuffer fbo, int w, int h){
+        if(fbo == null) return new FrameBuffer(w, h);
+        fbo.resize(w, h);
+        return fbo;
+    }
+
+    //shared team counts & unit transfer
+
+    static void syncSharedTeamCounts(){
+        int n = Vars.content.units().size;
+        int[][] counts = new int[Team.all.length][];
+        int[] sums = new int[Team.all.length], caps = new int[Team.all.length];
+
+        Runnable add = () -> Groups.unit.each(u -> !u.dead, u -> {
+            int tid = u.team.id;
+            if(counts[tid] == null) counts[tid] = new int[n];
+            counts[tid][u.type.id]++; sums[tid]++;
+        });
+        add.run();
+        for(BunkerBlock.BunkerBuild b : active) if(b.isValid() && b.interior != null && Scopes.isReady(b.interior)) b.interior.tryRun(add);
+        for(int tid = 0; tid < Team.all.length; tid++) if(counts[tid] != null) caps[tid] = Team.all[tid].data().unitCap;
+
+        Runnable apply = () -> {
+            for(int tid = 0; tid < Team.all.length; tid++){
+                if(counts[tid] == null) continue;
+                Teams.TeamData td = Team.all[tid].data();
+                if(td.typeCounts == null || td.typeCounts.length != n) td.typeCounts = new int[n];
+                System.arraycopy(counts[tid], 0, td.typeCounts, 0, n);
+                td.unitCount = sums[tid];
+                if(Context.current() != null){
+                    td.unitCap = caps[tid];
+                    Vars.state.rules.unitCapVariable = false;
+                    Vars.state.rules.unitCap = Math.max(caps[tid], 16);
+                }
+            }
+        };
+        apply.run();
+        for(BunkerBlock.BunkerBuild b : active) if(b.isValid() && b.interior != null && Scopes.isReady(b.interior)) b.interior.tryRun(apply);
+    }
+
+    //skip turret proxies, tethered drones, missiles, and internal units
+    static boolean canTransfer(@Nullable Unit u){
+        return u != null && !u.dead() && u.isAdded()
+            && !(u instanceof BlockUnitc) && !(u instanceof BuildingTetherc) && !(u instanceof TimedKillc)
+            && !u.type.internal;
+    }
+
+    public static void transferUnit(@Nullable Context from, @Nullable Context to, Unit unit, float x, float y, float rot){
+        if(!canTransfer(unit) || from == to) return;
         boolean[] wasPlayer = {false};
+
         Runnable detach = () -> {
             wasPlayer[0] = unit.isPlayer() && unit.getPlayer() == Vars.player;
-            if(unit.isPlayer()) unit.getPlayer().clearUnit();
+            if(unit.isPlayer()){
+                Player p = unit.getPlayer();
+                p.clearUnit();
+                //remove source Player from Groups.player so it doesn't auto-respawn a new core unit while away
+                if(wasPlayer[0] && p.isAdded()) p.remove();
+            }
             unit.clearBuilding();
+            if(unit.controller() instanceof CommandAI cmd){ cmd.targetPos = null; cmd.attackTarget = null; }
+            else if(unit.controller() instanceof AIController) unit.resetController();
+            //detach physics before remove so the source quadtree doesn't keep stale refs
             Physics.remove(unit);
             if(unit.isAdded()) unit.remove();
             if(unit.trail != null) unit.trail.clear();
         };
+
         Runnable attach = () -> {
             unit.id(EntityGroup.nextId());
-            unit.set(x, y);
-            unit.vel.setZero();
-            unit.updateLastPosition();
-            boolean prev = unit.spawnedByCore();
+            unit.set(x, y); unit.rotation = rot; unit.vel.setZero(); unit.updateLastPosition();
+            boolean prevCore = unit.spawnedByCore();
             unit.spawnedByCore(true);
-            try{ unit.add(); } finally{ unit.spawnedByCore(prev); }
+            try{ unit.add(); } finally{ unit.spawnedByCore(prevCore); }
             if(wasPlayer[0] && Vars.player != null){
                 Vars.player.team(unit.team);
                 if(!Vars.player.isAdded()) Vars.player.add();
-                Vars.player.unit(unit);
-                Vars.player.set(x, y);
+                Vars.player.justSwitchFrom = Vars.player.justSwitchTo = null;
+                Vars.player.unit(unit); Vars.player.set(x, y);
                 if(Core.camera != null) Core.camera.position.set(x, y);
             }
         };
+
         if(from == null) detach.run(); else from.run(detach);
         if(to == null) attach.run(); else to.run(attach);
     }
 
-    public static class BunkerBlock extends Block{
-        public static final int room = 16;
+    //the block
 
-        public BunkerBlock(String name){
-            super(name);
-            buildType = BunkerBuild::new;
-        }
+    public static class BunkerBlock extends Block{
+        public BunkerBlock(String name){ super(name); buildType = BunkerBuild::new; clipSize = 192f; }
 
         public class BunkerBuild extends Building{
-            public @Nullable Context interior;
+            public @Nullable Context parentWorld, interior;
             public @Nullable WorldView view;
             public @Nullable Player innerPlayer;
             public @Nullable FrameBuffer fbo;
+            public @Nullable String registeredKey;
 
             @Override
             public void placed(){
                 super.placed();
-                if(interior != null || Context.current() != null) return;
-                Context world = new Context(config -> config.headless = Vars.headless);
+                if(interior != null) return;
+                parentWorld = Context.current();
+                if(parentWorld != null) postHost(this::createInteriorOnHost); else createInteriorOnHost();
+            }
+
+            void createInteriorOnHost(){
+                if(interior != null || !isValid() || (parentWorld != null && !Scopes.isReady(parentWorld))) return;
+                Context world = new Context(cfg -> cfg.headless = Vars.headless);
+                int mapSize = room + 2;
+                GameState.State hostState = Vars.state.getState();
                 world.run(() -> {
-                    Vars.world.loadGenerator(room, room, tiles -> {
+                    Vars.world.loadGenerator(mapSize, mapSize, tiles -> {
                         tiles.fill();
-                        for(int tx = 0; tx < room; tx++){
-                            for(int ty = 0; ty < room; ty++){
-                                Tile t = tiles.getn(tx, ty);
-                                t.setFloor(Blocks.metalFloor.asFloor());
-                                if(tx == 0 || ty == 0 || tx == room - 1 || ty == room - 1) t.setBlock(Blocks.copperWall, team);
-                            }
+                        for(int tx = 0; tx < mapSize; tx++) for(int ty = 0; ty < mapSize; ty++){
+                            boolean margin = tx == 0 || ty == 0 || tx == mapSize - 1 || ty == mapSize - 1;
+                            tiles.getn(tx, ty).setFloor((margin ? Blocks.empty : Blocks.metalFloor).asFloor());
                         }
                     });
                     Vars.logic.play();
-                    Vars.state.set(GameState.State.playing);
+                    Vars.state.set(hostState == GameState.State.paused ? GameState.State.paused : GameState.State.playing);
                     Vars.state.teams.updateTeamStats();
                 });
-                interiors.put(String.valueOf(pos()), world);
+                registeredKey = makeStoreKey();
+                interiors.put(registeredKey, world);
                 attachInterior(world);
             }
 
             public void attachInterior(Context world){
                 interior = world;
                 Rules hostRules = Vars.state.rules;
+                int hostCap = Math.max(team.data().unitCap, 16);
                 world.run(() -> {
                     Rules r = hostRules.copy();
-                    r.fog = false;
-                    r.borderDarkness = false;
-                    Vars.state.rules = r;
+                    r.fog = false; r.borderDarkness = false; r.unitCapVariable = false; r.unitCap = hostCap;
+                    Vars.state.rules = r; team.data().unitCap = hostCap;
+
+                    Events.on(StateChangeEvent.class, BunkerMod::onStateChange);
+                    Events.run(Trigger.preDraw, () -> {
+                        if(Vars.headless || !Vars.state.isGame() || capturingBackdrop) return;
+                        for(BunkerBuild c : active) if(c.parentWorld == world && !WorldFocus.isFocused(c.interior)) c.renderInterior();
+                    });
+                    Events.run(Trigger.draw, () -> {
+                        if(capturingBackdrop && activeOver != null && drawingAncestor == world) Draw.draw(Layer.blockOver + 0.5f, BunkerMod::switchBackdropToOver);
+                        if(underTex != null && (capturingBackdrop ? drawingAncestor == world : WorldFocus.isFocused(world))){
+                            drawBackdrop(underTex, false);
+                            if(overTex != null) drawBackdrop(overTex, true);
+                        }
+                    });
                 });
+
                 if(!active.contains(this, true)) active.add(this);
                 if(!Vars.headless){
                     view = WorldView.attach(world);
                     view.clearColor.set(0f, 0f, 0f, 0f);
-                    world.run(() -> Vars.renderer.updateAllDarkness());
                     innerPlayer = WorldPlayer.attach(world);
                     innerPlayer.team(team);
-                    fbo = world.own(new FrameBuffer(256, 256));
+                    fbo = world.own(new FrameBuffer(768, 768));
                     resetThumbnailCamera();
                 }
             }
 
             void resetThumbnailCamera(){
-                if(view == null || interior == null || !Scopes.isReady(interior)) return;
-                float side = room * Vars.tilesize, c = (room - 1) * Vars.tilesize / 2f;
-                interior.run(() -> { view.camera.position.set(c, c); view.camera.resize(side, side); });
-            }
-
-            public void renderThumbnail(){
-                if(view == null || fbo == null || interior == null || !Scopes.isReady(interior)) return;
-                resetThumbnailCamera();
-                Draw.flush();
-                fbo.begin(Color.clear);
-                try{ view.tryDraw(); Draw.flush(); } finally{ fbo.end(); }
-            }
-
-            public void enterFocus(){
                 if(interior == null || view == null || !Scopes.isReady(interior)) return;
-                float c = (room - 1) * Vars.tilesize / 2f;
-                Unit u = Vars.player != null && !Vars.player.dead() ? Vars.player.unit() : null;
-                if(u != null) transferUnit(null, interior, u, c, c);
+                float u = (room + previewMargin * 2f) * Vars.tilesize;
+                interior.run(() -> { view.camera.position.set(roomCenter, roomCenter); view.camera.resize(u, u); });
+            }
+
+            void onFocusEnter(){
+                if(interior == null || !Scopes.isReady(interior)) return;
                 interior.run(() -> {
-                    if(innerPlayer != null && !innerPlayer.isAdded()) innerPlayer.add();
-                    view.camera.position.set(c, c);
+                    if(innerPlayer != null){ innerPlayer.team(team); if(!innerPlayer.isAdded()) innerPlayer.add(); }
                     Vars.renderer.camerascale = Vars.renderer.targetscale = 4f;
                 });
-                WorldFocus.set(interior);
+            }
+
+            void onFocusExit(){
+                if(interior != null && Scopes.isReady(interior) && innerPlayer != null){
+                    interior.run(() -> { innerPlayer.clearUnit(); innerPlayer.remove(); });
+                }
+                resetThumbnailCamera();
+            }
+
+            public void enter(){
+                if(interior == null || view == null || !Scopes.isReady(interior)) return;
+                Context src = WorldFocus.current(), dst = interior;
+                Runnable act = () -> {
+                    if(!Scopes.isReady(dst)) return;
+                    Unit u = currentUnit(src);
+                    Context unitSrc = (src == null && u != null && parentWorld != null && Scopes.isReady(parentWorld)
+                        && parentWorld.get(() -> Groups.unit.getByID(u.id) == u)) ? parentWorld : src;
+                    WorldFocus.set(dst);
+                    if(canTransfer(u)) transferUnit(unitSrc, dst, u, roomCenter, roomCenter, 90f);
+                    else dst.run(() -> { if(Vars.player != null) Vars.player.set(roomCenter, roomCenter); if(Core.camera != null) Core.camera.position.set(roomCenter, roomCenter); });
+                };
+                if(Context.current() != null) postHost(act); else act.run();
             }
 
             public void exitFocus(){
                 if(interior == null) return;
-                Unit u = Scopes.isReady(interior) ? interior.get(() -> Vars.player != null && !Vars.player.dead() ? Vars.player.unit() : null) : null;
-                if(u != null) transferUnit(interior, null, u, x, y - size * Vars.tilesize);
-                WorldFocus.set(null);
-                if(innerPlayer != null && Scopes.isReady(interior)) interior.run(() -> { innerPlayer.clearUnit(); innerPlayer.remove(); });
+                Context src = interior, unitDst = parentWorld != null && Scopes.isReady(parentWorld) ? parentWorld : null;
+                Context focusDst = isFocusable(unitDst) ? unitDst : null;
+                float ex = x, ey = y - size * Vars.tilesize;
+                if(focusDst != null){
+                    float min = 2.5f * Vars.tilesize, max = (room - 1.5f) * Vars.tilesize;
+                    if(ey < min) ey = y + size * Vars.tilesize;
+                    ex = Mathf.clamp(ex, min, max); ey = Mathf.clamp(ey, min, max);
+                }
+                float fex = ex, fey = ey;
+                Runnable act = () -> {
+                    Unit u = currentUnit(src);
+                    if(canTransfer(u)) transferUnit(src, unitDst, u, fex, fey, 270f);
+                    WorldFocus.set(focusDst);
+                    if(unitDst != null && focusDst == null && u != null && !u.dead() && Vars.player != null){
+                        Vars.player.team(u.team); Vars.player.unit(u);
+                    }
+                };
+                if(Context.current() != null) postHost(act); else act.run();
+            }
+
+            void renderInterior(){
+                if(view == null || fbo == null || interior == null || !Scopes.isReady(interior)) return;
                 resetThumbnailCamera();
+                Draw.flush();
+                fbo.begin(Color.clear);
+                try{ interior.run(() -> renderWithoutBloom(view::tryDraw)); Draw.flush(); }
+                finally{ fbo.end(); }
             }
 
             @Override
             public void updateTile(){
-                if(interior != null && Scopes.isReady(interior)) interior.tryUpdate(Time.delta);
+                if(interior == null || !Scopes.isReady(interior)) return;
+                //map parent camera into interior coords so Sound.at() attenuates and pans naturally
+                if(view != null && !WorldFocus.isFocused(interior) && Core.camera != null){
+                    float ratio = (size * Vars.tilesize) / roomUnits;
+                    view.camera.position.set(roomCenter + (Core.camera.position.x - x) / ratio, roomCenter + (Core.camera.position.y - y) / ratio);
+                }
+                interior.tryUpdate(Time.delta);
             }
 
             @Override
             public void draw(){
-                super.draw();
-                if(fbo == null || fbo.isDisposed()) return;
-                float drawSize = size * Vars.tilesize - 4f;
-                Blending prev = Draw.getBlend();
-                Draw.blend(premul);
-                Draw.rect(Draw.wrap(fbo.getTexture()), x, y, drawSize, -drawSize);
-                Draw.blend(prev);
+                if(fbo == null || fbo.isDisposed()){ super.draw(); return; }
+                if(WorldFocus.isFocused(interior) || focusChain.contains(interior)) return;
+                float fullDraw = (size * Vars.tilesize) * (room + previewMargin * 2f) / room;
+                float prevZ = Draw.z(); Blending prev = Draw.getBlend();
+                Draw.z(Layer.blockOver); Draw.blend(premul); Draw.color(Color.white);
+                Draw.rect(Draw.wrap(fbo.getTexture()), x, y, fullDraw, -fullDraw);
+                Draw.blend(prev); Draw.z(prevZ); Draw.reset();
             }
 
             @Override
             public void buildConfiguration(Table table){
-                table.button(Icon.eye, this::enterFocus).size(40f).tooltip("Enter (F8 to exit)");
+                table.button(Icon.play, this::enter).size(40f).tooltip("Enter bunker");
+                table.button(Icon.download, () -> {
+                    if(interior == null || !Scopes.isReady(interior)) return;
+                    Unit u = Units.closest(team, x, y, 80f, e -> !e.isPlayer() && e.type.allowedInPayloads && canTransfer(e));
+                    if(u == null) return;
+                    Context src = Context.current();
+                    Runnable move = () -> transferUnit(src, interior, u, roomCenter, roomCenter, u.rotation);
+                    if(src != null) postHost(move); else move.run();
+                }).size(40f).tooltip("Pull nearby unit inside");
+                table.button(Icon.upload, () -> {
+                    if(interior == null || !Scopes.isReady(interior)) return;
+                    Context dst = Context.current();
+                    Unit u = interior.get(() -> Groups.unit.find(e -> !e.isPlayer() && e.type.allowedInPayloads && canTransfer(e)));
+                    if(u == null) return;
+                    Runnable move = () -> transferUnit(interior, dst, u, x, y - size * Vars.tilesize, u.rotation);
+                    if(dst != null) postHost(move); else move.run();
+                }).size(40f).tooltip("Eject unit out");
             }
 
             @Override
             public void onRemoved(){
                 super.onRemoved();
+                Context closing = interior, dest = parentWorld; String key = registeredKey;
+                interior = null; view = null; innerPlayer = null; fbo = null; registeredKey = null;
                 active.remove(this, true);
-                if(interior != null){
-                    if(WorldFocus.isFocused(interior)) exitFocus();
-                    interiors.remove(String.valueOf(pos()));
-                    interior.closeLater();
-                    interior = null; view = null; innerPlayer = null; fbo = null;
-                }
+                if(closing == null) return;
+                Runnable cleanup = () -> {
+                    if(WorldFocus.isFocused(closing)){
+                        Context target = isFocusable(dest) ? dest : null;
+                        WorldFocus.set(target);
+                        if(target == null && Vars.player != null && !Vars.player.isAdded()) Vars.player.add();
+                    }
+                    if(key != null) interiors.remove(key);
+                    closing.closeLater();
+                };
+                if(Context.current() != null) postHost(cleanup); else cleanup.run();
+            }
+
+            String makeStoreKey(){
+                BunkerBuild pb = parentWorld == null ? null : findBuild(parentWorld);
+                String base = parentWorld == null ? String.valueOf(pos())
+                    : (pb != null && pb.registeredKey != null ? pb.registeredKey + "/" + pos()
+                        : "ext-" + System.identityHashCode(parentWorld) + "/" + pos());
+                String key = base;
+                for(int n = 1; interiors.get(key) != null; n++) key = base + "#" + n;
+                return key;
             }
         }
     }
