@@ -56,7 +56,9 @@ dependencies{
 
 ## Example
 
-A 3x3 bunker block with a live 16x16 interior.
+A single-file mod (`example.BunkerMod`) that adds a 3x3 **Bunker** block with a live, persistent 16x16 interior world. Click a bunker to enter it fullscreen (including nested bunkers) or move units in and out; outer worlds stay visible through a dimmed backdrop, and every interior saves inside the host `.msav`.
+
+Covers `Context`, `Physics.remove`, `WorldView`, `WorldFocus`, `WorldPlayer`, and `WorldStore` in one place.
 
 <details>
 <summary><b>Bunker block with a live interior</b></summary>
@@ -90,10 +92,19 @@ import seam.client.*;
 import seam.core.*;
 import seam.io.*;
 
+//3x3 bunker block with a live, persistent 16x16 interior world (supports nesting and .msav saves).
 public class BunkerMod extends Mod{
+    //16x16 playable metalFloor + 1-tile Blocks.empty border on each side.
     static final int room = 16;
-    static final float roomCenter = (room + 1) * Vars.tilesize / 2f, roomUnits = room * Vars.tilesize, previewMargin = 16f;
+    //Center of tiles 1..room in world units (tile 0 is centered at 0).
+    static final float roomCenter = (room + 1) * Vars.tilesize / 2f;
+    static final float roomUnits = room * Vars.tilesize;
+    //Throttle preview Bloom if too many bunkers are on screen at once (protects mobile FPS).
+    static final int maxBloomPreviews = 6;
+
+    //Premultiplied alpha for compositing transparent FBOs.
     static final Blending premul = new Blending(Gl.one, Gl.oneMinusSrcAlpha, Gl.one, Gl.oneMinusSrcAlpha);
+    //Swapped in during offscreen captures to hide selection boxes and placement guides.
     static final OverlayRenderer silentOverlays = new OverlayRenderer(){
         @Override public void drawBottom(){}
         @Override public void drawTop(){}
@@ -103,53 +114,98 @@ public class BunkerMod extends Mod{
     public static Block bunker;
 
     static final Seq<BunkerBlock.BunkerBuild> active = new Seq<>(false);
+    static final Seq<BunkerBlock.BunkerBuild> visiblePreviews = new Seq<>(false);
+    //Actions queued from inside a child world that must run in host scope (see postHost).
     static final Seq<Runnable> hostQueue = new Seq<>();
+    //Focused bunker and all enclosing ancestor bunkers.
     static final ObjectSet<Context> focusChain = new ObjectSet<>();
     static final Camera backdropCam = new Camera();
     static final Mat backdropProj = new Mat();
 
-    static @Nullable FrameBuffer underA, underB, overA, overB, underTex, overTex, activeUnder, activeOver;
+    //Shared screen-sized FBOs for live previews and two-layer ping-pong backdrops (under = dimmed terrain, over = units/bullets/effects).
+    static @Nullable FrameBuffer previewFbo, scratchFbo;
+    static @Nullable FrameBuffer underA, underB, overA, overB;
+    static @Nullable FrameBuffer underTex, overTex, activeUnder, activeOver;
     static @Nullable Context drawingAncestor;
-    static boolean capturingBackdrop, splittingHost, switchedToOver, syncingPause;
-
-    //lifecycle & events
+    static boolean capturingBackdrop, capturingPreview, hasPreview, splittingHost, switchedToOver, syncingPause;
 
     @Override
     public void init(){
+        //Embed all bunker worlds in the host .msav; Context::closeLater defers teardown to a clean host boundary.
         interiors = new WorldStore("example-bunkers", Context::closeLater);
         interiors.configure = (key, cfg) -> cfg.headless = Vars.headless;
+
+        //Reattach saved interiors after load. Keys are "parentKey/pos", so sorting by '/' attaches parents before children.
         interiors.afterRead = worlds -> {
-            //sort by '/' depth so parent bunkers attach before nested children
             Seq<String> keys = worlds.orderedKeys().copy();
             keys.sort((a, b) -> Integer.compare(Strings.count(a, '/'), Strings.count(b, '/')));
             for(String key : keys){
-                int slash = key.lastIndexOf('/'), pos = Strings.parseInt(slash < 0 ? key : key.substring(slash + 1), -1);
+                int slash = key.lastIndexOf('/');
+                int pos = Strings.parseInt(slash < 0 ? key : key.substring(slash + 1), -1);
                 if(pos < 0) continue;
+
                 Context parent = slash < 0 ? null : worlds.get(key.substring(0, slash));
                 if(slash >= 0 && (parent == null || !Scopes.isReady(parent))) continue;
+
                 BunkerBlock.BunkerBuild b = parent == null
                     ? (Vars.world.build(pos) instanceof BunkerBlock.BunkerBuild x ? x : null)
                     : parent.get(() -> Vars.world.build(pos) instanceof BunkerBlock.BunkerBuild x ? x : null);
-                if(b != null){ b.parentWorld = parent; b.registeredKey = key; b.attachInterior(worlds.get(key)); }
+                if(b != null){
+                    b.parentWorld = parent;
+                    b.registeredKey = key;
+                    b.attachInterior(worlds.get(key));
+                }
             }
         };
 
-        Events.on(ResetEvent.class, e -> { hostQueue.clear(); focusChain.clear(); active.clear(); });
-        Events.on(StateChangeEvent.class, BunkerMod::onStateChange);
-        Events.run(Trigger.update, BunkerMod::flushHostQueue);
-        Events.run(Trigger.afterGameUpdate, () -> { if(Vars.state.isPlaying() && !active.isEmpty()) syncSharedTeamCounts(); });
-
-        //split host rendering at blockOver so outer units/bullets/effects draw above the focused bunker
-        Events.run(Trigger.draw, () -> {
-            if(capturingBackdrop && activeOver != null && splittingHost) Draw.draw(Layer.blockOver + 0.5f, BunkerMod::switchBackdropToOver);
+        Events.on(ResetEvent.class, e -> {
+            hostQueue.clear();
+            focusChain.clear();
+            visiblePreviews.clear();
+            active.clear();
+            hasPreview = false;
         });
 
-        //render thumbnails in Trigger.preDraw (WorldView.draw() cannot run while Draw.sort(true) is active)
-        Events.run(Trigger.preDraw, () -> {
-            if(Vars.headless || !Vars.state.isGame() || capturingBackdrop) return;
-            for(BunkerBlock.BunkerBuild b : active){
-                if((b.parentWorld == null || !WorldPlayer.attached(b.parentWorld)) && !WorldFocus.isFocused(b.interior)) b.renderInterior();
+        //Sync pause/unpause (Space, Esc menu, dialogs) across host and all bunkers.
+        Events.on(StateChangeEvent.class, BunkerMod::onStateChange);
+
+        //Trigger.update fires before Logic.update checks isPaused(), so hostQueue drains even while paused.
+        Events.run(Trigger.update, BunkerMod::flushHostQueue);
+
+        //Step interiors after host AsyncCore & physics finish (never from updateTile(), where in-flight futures drop ticks on mobile).
+        Events.run(Trigger.afterGameUpdate, () -> {
+            if(!Vars.state.isPlaying() || active.isEmpty()) return;
+            //Reverse loop so a bunker destroyed mid-tick can safely remove itself from active.
+            for(int i = active.size - 1; i >= 0; i--){
+                BunkerBlock.BunkerBuild b = active.get(i);
+                if(!b.isValid() || b.interior == null || !Scopes.isReady(b.interior)) continue;
+
+                //Map host camera into interior coords so vanilla Sound.at() attenuates naturally when unfocused.
+                if(b.view != null && !WorldFocus.isFocused(b.interior) && Core.camera != null){
+                    float ratio = (b.block.size * Vars.tilesize) / roomUnits;
+                    b.view.camera.position.set(
+                        roomCenter + (Core.camera.position.x - b.x) / ratio,
+                        roomCenter + (Core.camera.position.y - b.y) / ratio
+                    );
+                }
+                b.interior.update(Time.delta);
             }
+            syncSharedTeamCounts();
+        });
+
+        //Split host backdrop capture at Layer.blockOver + 0.5f, or draw live previews during normal host rendering.
+        Events.run(Trigger.draw, () -> {
+            if(capturingBackdrop && activeOver != null && splittingHost){
+                Draw.draw(Layer.blockOver + 0.5f, BunkerMod::switchBackdropToOver);
+            }
+            if(!capturingBackdrop && !capturingPreview && hasPreview && WorldFocus.current() == null){
+                drawPreviewLayer();
+            }
+        });
+
+        //WorldView.draw() calls Draw.sort(true) internally, so render previews in Trigger.preDraw outside Building.draw().
+        Events.run(Trigger.preDraw, () -> {
+            if(WorldFocus.current() == null) capturePreviews(null);
         });
 
         Events.on(ClientLoadEvent.class, e -> {
@@ -161,6 +217,7 @@ public class BunkerMod extends Mod{
             });
         });
 
+        //Sync inner player entities and rebuild ancestor focusChain on focus switch.
         WorldFocus.onChange((prev, next) -> {
             if(prev != null){ BunkerBlock.BunkerBuild pb = findBuild(prev); if(pb != null) pb.onFocusExit(); }
             if(next != null){ BunkerBlock.BunkerBuild nb = findBuild(next); if(nb != null) nb.onFocusEnter(); }
@@ -172,8 +229,23 @@ public class BunkerMod extends Mod{
             }
         });
 
+        //Runs in host scope right before Renderer.update() while a child world is focused.
         WorldFocus.onBeforeRender(focused -> {
             flushHostQueue();
+            if(Vars.state.isGame() && Scopes.isReady(focused)){
+                BunkerBlock.BunkerBuild fb = findBuild(focused);
+                if(fb != null){
+                    boolean deadNoCore = focused.get(() -> Vars.player != null && Vars.player.dead() && Vars.player.bestCore() == null);
+                    //Bunkers have no CoreBlock: return to host on death or unitClear so the player can respawn cleanly.
+                    if(deadNoCore && fb.hadPlayerUnit){
+                        fb.hadPlayerUnit = false;
+                        WorldFocus.set(null);
+                        if(Vars.player != null && !Vars.player.isAdded()) Vars.player.add();
+                        return;
+                    }
+                    if(!deadNoCore) fb.hadPlayerUnit = true;
+                }
+            }
             if(!Vars.headless && Vars.state.isGame() && Scopes.isReady(focused)) captureBackdropChain(focused);
         });
     }
@@ -182,12 +254,18 @@ public class BunkerMod extends Mod{
     public void loadContent(){
         bunker = new BunkerBlock("bunker"){{
             requirements(Category.effect, ItemStack.with(Items.copper, 50));
-            size = 3; health = 450; update = true; solid = true; configurable = true;
+            size = 3;
+            health = 450;
+            //Required for Block.hasBuilding() to stay true without update = true.
+            destructible = true;
+            solid = true;
+            configurable = true;
         }};
     }
 
-    //defer work to host scope (Core.app.post inside a child world routes back into that child world)
+    //Core.app.post() inside a child world routes back into that child world; use hostQueue for host-only work.
     static void postHost(Runnable task){ hostQueue.add(task); }
+
     static void flushHostQueue(){
         if(hostQueue.isEmpty()) return;
         Seq<Runnable> copy = hostQueue.copy();
@@ -197,6 +275,7 @@ public class BunkerMod extends Mod{
 
     static @Nullable BunkerBlock.BunkerBuild findBuild(Context w){ return active.find(b -> b.interior == w); }
     static boolean isFocusable(@Nullable Context w){ return w != null && Scopes.isReady(w) && WorldView.attached(w) && WorldPlayer.attached(w); }
+
     static @Nullable Unit currentUnit(@Nullable Context w){
         Prov<Unit> read = () -> Vars.player != null && !Vars.player.dead() ? Vars.player.unit() : null;
         return w == null ? read.get() : (Scopes.isReady(w) ? w.get(read) : null);
@@ -209,7 +288,7 @@ public class BunkerMod extends Mod{
         if(b != null) b.exitFocus(); else WorldFocus.clear();
     }
 
-    //event-driven shared pause across host and all bunkers (handles Space and Esc/UI pause dialogs)
+    //Use blocking run() (not tryRun()) so a one-shot unpause event is never silently dropped.
     static void onStateChange(StateChangeEvent e){
         if(syncingPause || (e.to != GameState.State.playing && e.to != GameState.State.paused)) return;
         GameState.State to = e.to;
@@ -226,8 +305,96 @@ public class BunkerMod extends Mod{
         });
     }
 
-    //two-layer outer-world backdrop
+    //Render visible bunkers of the focused world into a shared screen-sized FBO (native Bloom, zero clipping).
+    static void capturePreviews(@Nullable Context owner){
+        if(Vars.headless || !Vars.state.isGame() || capturingBackdrop || capturingPreview || Core.camera == null) return;
 
+        visiblePreviews.clear();
+        float camX = Core.camera.position.x, camY = Core.camera.position.y;
+        float camW = Core.camera.width, camH = Core.camera.height;
+        //16-tile cull margin keeps off-edge lasers/bullets visible.
+        float halfW = camW / 2f + 128f, halfH = camH / 2f + 128f;
+        for(BunkerBlock.BunkerBuild b : active){
+            if(b.parentWorld != owner || !b.isValid() || b.view == null || b.interior == null
+                || !Scopes.isReady(b.interior) || WorldFocus.isFocused(b.interior) || focusChain.contains(b.interior)) continue;
+            if(Math.abs(b.x - camX) <= halfW && Math.abs(b.y - camY) <= halfH) visiblePreviews.add(b);
+        }
+        hasPreview = !visiblePreviews.isEmpty();
+        if(!hasPreview) return;
+
+        int sw = Math.max(1, Core.graphics.getWidth()), sh = Math.max(1, Core.graphics.getHeight());
+        previewFbo = ensureFbo(previewFbo, sw, sh);
+        boolean multi = visiblePreviews.size > 1;
+        if(multi) scratchFbo = ensureFbo(scratchFbo, sw, sh);
+        boolean disableBloom = visiblePreviews.size > maxBloomPreviews;
+
+        Mat prevProj = new Mat(Draw.proj());
+        capturingPreview = true;
+        try{
+            Draw.flush();
+            if(multi){
+                previewFbo.begin(Color.clear);
+                previewFbo.end();
+            }
+            for(BunkerBlock.BunkerBuild b : visiblePreviews){
+                float ratio = (b.block.size * Vars.tilesize) / roomUnits;
+                float ix = roomCenter + (camX - b.x) / ratio;
+                float iy = roomCenter + (camY - b.y) / ratio;
+                float iw = camW / ratio, ih = camH / ratio;
+                FrameBuffer target = multi ? scratchFbo : previewFbo;
+
+                Draw.flush();
+                target.begin(Color.clear);
+                try{
+                    b.interior.run(() -> {
+                        b.view.camera.position.set(ix, iy);
+                        b.view.camera.resize(iw, ih);
+                        renderOffscreen(disableBloom, b.view::tryDraw);
+                    });
+                    Draw.flush();
+                }finally{
+                    target.end();
+                }
+
+                if(multi){
+                    scratchFbo.getTexture().setFilter(Texture.TextureFilter.nearest);
+                    previewFbo.begin();
+                    try{
+                        Draw.proj(0f, 0f, sw, sh);
+                        Blending prev = Draw.getBlend();
+                        Draw.blend(premul);
+                        Draw.color(Color.white);
+                        Draw.rect(Draw.wrap(scratchFbo.getTexture()), sw / 2f, sh / 2f, sw, -sh);
+                        Draw.flush();
+                        Draw.blend(prev);
+                    }finally{
+                        previewFbo.end();
+                    }
+                }
+            }
+        }finally{
+            capturingPreview = false;
+            Draw.proj(prevProj);
+            Draw.reset();
+        }
+    }
+
+    //Draw previewFbo directly on Draw.rect (not inside Draw.draw) because SpriteBatch.setBlending() does not flush.
+    static void drawPreviewLayer(){
+        if(previewFbo == null || previewFbo.isDisposed() || Core.camera == null) return;
+        previewFbo.getTexture().setFilter(Texture.TextureFilter.nearest);
+        float prevZ = Draw.z();
+        Blending prev = Draw.getBlend();
+        Draw.z(Layer.blockOver);
+        Draw.blend(premul);
+        Draw.color(Color.white);
+        Draw.rect(Draw.wrap(previewFbo.getTexture()), Core.camera.position.x, Core.camera.position.y, Core.camera.width, -Core.camera.height);
+        Draw.blend(prev);
+        Draw.z(prevZ);
+        Draw.reset();
+    }
+
+    //Mid-flush split at Layer.blockOver + 0.5f: dim terrain/blocks in activeUnder, then redirect units/effects to activeOver.
     static void switchBackdropToOver(){
         if(activeUnder == null || activeOver == null || switchedToOver) return;
         Draw.flush();
@@ -244,6 +411,7 @@ public class BunkerMod extends Mod{
         switchedToOver = true;
     }
 
+    //Composite dimmed outer terrain (over = false) or outer units/bullets/effects (over = true).
     static void drawBackdrop(FrameBuffer fbo, boolean over){
         if(fbo == null || fbo.isDisposed() || Core.camera == null) return;
         fbo.getTexture().setFilter(Texture.TextureFilter.linear);
@@ -252,24 +420,29 @@ public class BunkerMod extends Mod{
         Draw.z(over ? Layer.effect + 5f : Layer.floor - 1f);
         if(over) Draw.blend(premul);
         Draw.color(Color.white);
+        //Negative height flips OpenGL's bottom-up FBO texture.
         Draw.rect(Draw.wrap(fbo.getTexture()), Core.camera.position.x, Core.camera.position.y, Core.camera.width, -Core.camera.height);
         if(over) Draw.blend(prev);
         Draw.z(prevZ);
         Draw.reset();
     }
 
-    //temporarily hide overlays and bloom so offscreen FBO captures preserve clean transparent alpha
-    static void renderWithoutBloom(Runnable draw){
+    //Hide overlays during offscreen captures; optionally disable Bloom when throttling previews.
+    static void renderOffscreen(boolean disableBloom, Runnable draw){
         OverlayRenderer prevOv = Vars.renderer.overlays;
         Bloom prevBloom = Vars.renderer.bloom;
         Reflect.set(Renderer.class, Vars.renderer, "overlays", silentOverlays);
-        Vars.renderer.bloom = null;
+        if(disableBloom) Vars.renderer.bloom = null;
         try{ draw.run(); }
-        finally{ Vars.renderer.bloom = prevBloom; Reflect.set(Renderer.class, Vars.renderer, "overlays", prevOv); }
+        finally{
+            if(disableBloom) Vars.renderer.bloom = prevBloom;
+            Reflect.set(Renderer.class, Vars.renderer, "overlays", prevOv);
+        }
     }
 
     record Pass(@Nullable Context world, float x, float y, float w, float h){}
 
+    //Capture enclosing worlds from host down to the immediate parent into underTex/overTex, matched 1:1 to interior zoom.
     static void captureBackdropChain(Context focused){
         BunkerBlock.BunkerBuild fb = findBuild(focused);
         if(fb == null || fb.view == null) return;
@@ -277,13 +450,14 @@ public class BunkerMod extends Mod{
         underA = ensureFbo(underA, sw, sh); underB = ensureFbo(underB, sw, sh);
         overA = ensureFbo(overA, sw, sh); overB = ensureFbo(overB, sw, sh);
 
-        //onBeforeRender runs before Renderer.update(), so predict this frame's lerped camera scale to avoid 1-frame zoom lag
+        //Predict this frame's lerped camerascale (onBeforeRender fires before Renderer.update) to avoid 1-frame zoom lag.
         float scale = focused.get(() -> {
             float target = Mathf.clamp(Vars.renderer.targetscale, Vars.renderer.minScale(), Vars.renderer.maxScale());
             float s = Mathf.lerpDelta(Vars.renderer.camerascale, target, 0.1f);
             return Math.max(0.01f, Mathf.equal(s, target, 0.001f) ? target : s);
         });
 
+        //Walk up parent worlds, shrinking the viewport by (block footprint / roomUnits) at each level.
         float cx = fb.view.camera.position.x, cy = fb.view.camera.position.y, cw = sw / scale, ch = sh / scale;
         Seq<Pass> chain = new Seq<>();
         for(BunkerBlock.BunkerBuild cur = fb; cur != null && chain.size < 16; ){
@@ -294,6 +468,7 @@ public class BunkerMod extends Mod{
             cur = cur.parentWorld == null ? null : findBuild(cur.parentWorld);
         }
 
+        //Render outermost ancestor first, ping-ponging A/B FBO pairs.
         FrameBuffer wUnder = underA, wOver = overA, pUnder = null, pOver = null;
         Mat prevProj = new Mat(Draw.proj());
         capturingBackdrop = true; underTex = null; overTex = null;
@@ -310,7 +485,7 @@ public class BunkerMod extends Mod{
                     if(p.world == null){
                         Camera prevCam = Core.camera;
                         backdropCam.position.set(p.x, p.y); backdropCam.resize(p.w, p.h);
-                        try{ Core.camera = backdropCam; renderWithoutBloom(Vars.renderer::draw); Draw.flush(); }
+                        try{ Core.camera = backdropCam; renderOffscreen(false, Vars.renderer::draw); Draw.flush(); }
                         finally{ Core.camera = prevCam; }
                     }else if(Scopes.isReady(p.world)){
                         WorldView pv = WorldView.of(p.world);
@@ -318,7 +493,7 @@ public class BunkerMod extends Mod{
                         float ox = pv.camera.position.x, oy = pv.camera.position.y, ow = pv.camera.width, oh = pv.camera.height;
                         try{
                             pv.camera.position.set(p.x, p.y); pv.camera.resize(p.w, p.h);
-                            p.world.run(() -> renderWithoutBloom(pv::draw));
+                            p.world.run(() -> renderOffscreen(false, pv::draw));
                             Draw.flush();
                         }finally{ pv.camera.position.set(ox, oy); pv.camera.resize(ow, oh); }
                     }
@@ -343,8 +518,7 @@ public class BunkerMod extends Mod{
         return fbo;
     }
 
-    //shared team counts & unit transfer
-
+    //Sum live units across host and all bunkers and mirror host unitCap into coreless interiors.
     static void syncSharedTeamCounts(){
         int n = Vars.content.units().size;
         int[][] counts = new int[Team.all.length][];
@@ -356,7 +530,7 @@ public class BunkerMod extends Mod{
             counts[tid][u.type.id]++; sums[tid]++;
         });
         add.run();
-        for(BunkerBlock.BunkerBuild b : active) if(b.isValid() && b.interior != null && Scopes.isReady(b.interior)) b.interior.tryRun(add);
+        for(BunkerBlock.BunkerBuild b : active) if(b.isValid() && b.interior != null && Scopes.isReady(b.interior)) b.interior.run(add);
         for(int tid = 0; tid < Team.all.length; tid++) if(counts[tid] != null) caps[tid] = Team.all[tid].data().unitCap;
 
         Runnable apply = () -> {
@@ -374,16 +548,17 @@ public class BunkerMod extends Mod{
             }
         };
         apply.run();
-        for(BunkerBlock.BunkerBuild b : active) if(b.isValid() && b.interior != null && Scopes.isReady(b.interior)) b.interior.tryRun(apply);
+        for(BunkerBlock.BunkerBuild b : active) if(b.isValid() && b.interior != null && Scopes.isReady(b.interior)) b.interior.run(apply);
     }
 
-    //skip turret proxies, tethered drones, missiles, and internal units
+    //Exclude turret proxies, tethered drones, timed missiles, and internal units.
     static boolean canTransfer(@Nullable Unit u){
         return u != null && !u.dead() && u.isAdded()
             && !(u instanceof BlockUnitc) && !(u instanceof BuildingTetherc) && !(u instanceof TimedKillc)
             && !u.type.internal;
     }
 
+    //Move a live Unit instance between worlds (null = host) without cloning. Must run in host scope.
     public static void transferUnit(@Nullable Context from, @Nullable Context to, Unit unit, float x, float y, float rot){
         if(!canTransfer(unit) || from == to) return;
         boolean[] wasPlayer = {false};
@@ -393,13 +568,13 @@ public class BunkerMod extends Mod{
             if(unit.isPlayer()){
                 Player p = unit.getPlayer();
                 p.clearUnit();
-                //remove source Player from Groups.player so it doesn't auto-respawn a new core unit while away
+                //Detach source Player so Player.update() does not spawn a duplicate core unit.
                 if(wasPlayer[0] && p.isAdded()) p.remove();
             }
             unit.clearBuilding();
             if(unit.controller() instanceof CommandAI cmd){ cmd.targetPos = null; cmd.attackTarget = null; }
             else if(unit.controller() instanceof AIController) unit.resetController();
-            //detach physics before remove so the source quadtree doesn't keep stale refs
+            //Always call Physics.remove() while the source world is active and before unit.remove().
             Physics.remove(unit);
             if(unit.isAdded()) unit.remove();
             if(unit.trail != null) unit.trail.clear();
@@ -407,13 +582,17 @@ public class BunkerMod extends Mod{
 
         Runnable attach = () -> {
             unit.id(EntityGroup.nextId());
-            unit.set(x, y); unit.rotation = rot; unit.vel.setZero(); unit.updateLastPosition();
+            unit.set(x, y); unit.rotation = rot; unit.vel.setZero();
+            unit.updateLastPosition();
+            //Bypass unitCap check during Unit.add() in case caps have not synced yet this frame.
             boolean prevCore = unit.spawnedByCore();
             unit.spawnedByCore(true);
             try{ unit.add(); } finally{ unit.spawnedByCore(prevCore); }
+
             if(wasPlayer[0] && Vars.player != null){
                 Vars.player.team(unit.team);
                 if(!Vars.player.isAdded()) Vars.player.add();
+                //Reset switch-guards so re-possessing the same Unit instance is not ignored.
                 Vars.player.justSwitchFrom = Vars.player.justSwitchTo = null;
                 Vars.player.unit(unit); Vars.player.set(x, y);
                 if(Core.camera != null) Core.camera.position.set(x, y);
@@ -424,31 +603,35 @@ public class BunkerMod extends Mod{
         if(to == null) attach.run(); else to.run(attach);
     }
 
-    //the block
-
     public static class BunkerBlock extends Block{
-        public BunkerBlock(String name){ super(name); buildType = BunkerBuild::new; clipSize = 192f; }
+        public BunkerBlock(String name){
+            super(name);
+            buildType = BunkerBuild::new;
+        }
 
         public class BunkerBuild extends Building{
             public @Nullable Context parentWorld, interior;
             public @Nullable WorldView view;
             public @Nullable Player innerPlayer;
-            public @Nullable FrameBuffer fbo;
             public @Nullable String registeredKey;
+            boolean hadPlayerUnit;
 
             @Override
             public void placed(){
                 super.placed();
                 if(interior != null) return;
+                //Context.current() is null on host, or the enclosing bunker's Context when nested.
                 parentWorld = Context.current();
                 if(parentWorld != null) postHost(this::createInteriorOnHost); else createInteriorOnHost();
             }
 
             void createInteriorOnHost(){
                 if(interior != null || !isValid() || (parentWorld != null && !Scopes.isReady(parentWorld))) return;
+                //Keep default FogControl (with rules.fog = false): vanilla block deconstruction queries it.
                 Context world = new Context(cfg -> cfg.headless = Vars.headless);
                 int mapSize = room + 2;
                 GameState.State hostState = Vars.state.getState();
+
                 world.run(() -> {
                     Vars.world.loadGenerator(mapSize, mapSize, tiles -> {
                         tiles.fill();
@@ -461,6 +644,7 @@ public class BunkerMod extends Mod{
                     Vars.state.set(hostState == GameState.State.paused ? GameState.State.paused : GameState.State.playing);
                     Vars.state.teams.updateTeamStats();
                 });
+
                 registeredKey = makeStoreKey();
                 interiors.put(registeredKey, world);
                 attachInterior(world);
@@ -470,21 +654,32 @@ public class BunkerMod extends Mod{
                 interior = world;
                 Rules hostRules = Vars.state.rules;
                 int hostCap = Math.max(team.data().unitCap, 16);
+
                 world.run(() -> {
                     Rules r = hostRules.copy();
-                    r.fog = false; r.borderDarkness = false; r.unitCapVariable = false; r.unitCap = hostCap;
-                    Vars.state.rules = r; team.data().unitCap = hostCap;
+                    r.fog = false;
+                    r.borderDarkness = false;
+                    r.unitCapVariable = false;
+                    r.unitCap = hostCap;
+                    Vars.state.rules = r;
+                    team.data().unitCap = hostCap;
 
                     Events.on(StateChangeEvent.class, BunkerMod::onStateChange);
+
                     Events.run(Trigger.preDraw, () -> {
-                        if(Vars.headless || !Vars.state.isGame() || capturingBackdrop) return;
-                        for(BunkerBuild c : active) if(c.parentWorld == world && !WorldFocus.isFocused(c.interior)) c.renderInterior();
+                        if(WorldFocus.isFocused(world)) capturePreviews(world);
                     });
+
                     Events.run(Trigger.draw, () -> {
-                        if(capturingBackdrop && activeOver != null && drawingAncestor == world) Draw.draw(Layer.blockOver + 0.5f, BunkerMod::switchBackdropToOver);
+                        if(capturingBackdrop && activeOver != null && drawingAncestor == world){
+                            Draw.draw(Layer.blockOver + 0.5f, BunkerMod::switchBackdropToOver);
+                        }
                         if(underTex != null && (capturingBackdrop ? drawingAncestor == world : WorldFocus.isFocused(world))){
                             drawBackdrop(underTex, false);
                             if(overTex != null) drawBackdrop(overTex, true);
+                        }
+                        if(!capturingBackdrop && !capturingPreview && hasPreview && WorldFocus.isFocused(world)){
+                            drawPreviewLayer();
                         }
                     });
                 });
@@ -492,18 +687,21 @@ public class BunkerMod extends Mod{
                 if(!active.contains(this, true)) active.add(this);
                 if(!Vars.headless){
                     view = WorldView.attach(world);
+                    //Transparent clear so the 1-tile empty border lets outer worlds show through.
                     view.clearColor.set(0f, 0f, 0f, 0f);
                     innerPlayer = WorldPlayer.attach(world);
                     innerPlayer.team(team);
-                    fbo = world.own(new FrameBuffer(768, 768));
-                    resetThumbnailCamera();
                 }
             }
 
-            void resetThumbnailCamera(){
-                if(interior == null || view == null || !Scopes.isReady(interior)) return;
-                float u = (room + previewMargin * 2f) * Vars.tilesize;
-                interior.run(() -> { view.camera.position.set(roomCenter, roomCenter); view.camera.resize(u, u); });
+            //Clamp exit point inside parent room for nested bunkers (flip above block if near bottom wall).
+            float exitX(boolean nested){ return nested ? Mathf.clamp(x, 2.5f * Vars.tilesize, (room - 1.5f) * Vars.tilesize) : x; }
+
+            float exitY(boolean nested){
+                float ey = y - size * Vars.tilesize;
+                if(!nested) return ey;
+                float min = 2.5f * Vars.tilesize, max = (room - 1.5f) * Vars.tilesize;
+                return Mathf.clamp(ey < min ? y + size * Vars.tilesize : ey, min, max);
             }
 
             void onFocusEnter(){
@@ -515,10 +713,10 @@ public class BunkerMod extends Mod{
             }
 
             void onFocusExit(){
+                hadPlayerUnit = false;
                 if(interior != null && Scopes.isReady(interior) && innerPlayer != null){
                     interior.run(() -> { innerPlayer.clearUnit(); innerPlayer.remove(); });
                 }
-                resetThumbnailCamera();
             }
 
             public void enter(){
@@ -527,30 +725,30 @@ public class BunkerMod extends Mod{
                 Runnable act = () -> {
                     if(!Scopes.isReady(dst)) return;
                     Unit u = currentUnit(src);
+                    //Handle bunkers placed inside another mod's non-focusable Seam world (e.g. a moving deck).
                     Context unitSrc = (src == null && u != null && parentWorld != null && Scopes.isReady(parentWorld)
                         && parentWorld.get(() -> Groups.unit.getByID(u.id) == u)) ? parentWorld : src;
-                    WorldFocus.set(dst);
+                    //Transfer before WorldFocus.set() so source player ownership is still intact.
                     if(canTransfer(u)) transferUnit(unitSrc, dst, u, roomCenter, roomCenter, 90f);
                     else dst.run(() -> { if(Vars.player != null) Vars.player.set(roomCenter, roomCenter); if(Core.camera != null) Core.camera.position.set(roomCenter, roomCenter); });
+                    WorldFocus.set(dst);
                 };
                 if(Context.current() != null) postHost(act); else act.run();
             }
 
             public void exitFocus(){
                 if(interior == null) return;
-                Context src = interior, unitDst = parentWorld != null && Scopes.isReady(parentWorld) ? parentWorld : null;
+                Context src = interior;
+                Context unitDst = parentWorld != null && Scopes.isReady(parentWorld) ? parentWorld : null;
                 Context focusDst = isFocusable(unitDst) ? unitDst : null;
-                float ex = x, ey = y - size * Vars.tilesize;
-                if(focusDst != null){
-                    float min = 2.5f * Vars.tilesize, max = (room - 1.5f) * Vars.tilesize;
-                    if(ey < min) ey = y + size * Vars.tilesize;
-                    ex = Mathf.clamp(ex, min, max); ey = Mathf.clamp(ey, min, max);
-                }
-                float fex = ex, fey = ey;
+                float ex = exitX(focusDst != null), ey = exitY(focusDst != null);
+
                 Runnable act = () -> {
                     Unit u = currentUnit(src);
-                    if(canTransfer(u)) transferUnit(src, unitDst, u, fex, fey, 270f);
+                    if(canTransfer(u)) transferUnit(src, unitDst, u, ex, ey, 270f);
                     WorldFocus.set(focusDst);
+                    //Always restore host Vars.player so exiting while dead or from a turret never soft-locks respawn.
+                    if(focusDst == null && Vars.player != null && !Vars.player.isAdded()) Vars.player.add();
                     if(unitDst != null && focusDst == null && u != null && !u.dead() && Vars.player != null){
                         Vars.player.team(u.team); Vars.player.unit(u);
                     }
@@ -558,35 +756,12 @@ public class BunkerMod extends Mod{
                 if(Context.current() != null) postHost(act); else act.run();
             }
 
-            void renderInterior(){
-                if(view == null || fbo == null || interior == null || !Scopes.isReady(interior)) return;
-                resetThumbnailCamera();
-                Draw.flush();
-                fbo.begin(Color.clear);
-                try{ interior.run(() -> renderWithoutBloom(view::tryDraw)); Draw.flush(); }
-                finally{ fbo.end(); }
-            }
-
-            @Override
-            public void updateTile(){
-                if(interior == null || !Scopes.isReady(interior)) return;
-                //map parent camera into interior coords so Sound.at() attenuates and pans naturally
-                if(view != null && !WorldFocus.isFocused(interior) && Core.camera != null){
-                    float ratio = (size * Vars.tilesize) / roomUnits;
-                    view.camera.position.set(roomCenter + (Core.camera.position.x - x) / ratio, roomCenter + (Core.camera.position.y - y) / ratio);
-                }
-                interior.tryUpdate(Time.delta);
-            }
-
             @Override
             public void draw(){
-                if(fbo == null || fbo.isDisposed()){ super.draw(); return; }
                 if(WorldFocus.isFocused(interior) || focusChain.contains(interior)) return;
-                float fullDraw = (size * Vars.tilesize) * (room + previewMargin * 2f) / room;
-                float prevZ = Draw.z(); Blending prev = Draw.getBlend();
-                Draw.z(Layer.blockOver); Draw.blend(premul); Draw.color(Color.white);
-                Draw.rect(Draw.wrap(fbo.getTexture()), x, y, fullDraw, -fullDraw);
-                Draw.blend(prev); Draw.z(prevZ); Draw.reset();
+                if(interior != null && Scopes.isReady(interior) && !capturingBackdrop && !capturingPreview
+                    && hasPreview && parentWorld == WorldFocus.current()) return;
+                super.draw();
             }
 
             @Override
@@ -605,7 +780,8 @@ public class BunkerMod extends Mod{
                     Context dst = Context.current();
                     Unit u = interior.get(() -> Groups.unit.find(e -> !e.isPlayer() && e.type.allowedInPayloads && canTransfer(e)));
                     if(u == null) return;
-                    Runnable move = () -> transferUnit(interior, dst, u, x, y - size * Vars.tilesize, u.rotation);
+                    float ex = exitX(dst != null), ey = exitY(dst != null);
+                    Runnable move = () -> transferUnit(interior, dst, u, ex, ey, u.rotation);
                     if(dst != null) postHost(move); else move.run();
                 }).size(40f).tooltip("Eject unit out");
             }
@@ -613,12 +789,15 @@ public class BunkerMod extends Mod{
             @Override
             public void onRemoved(){
                 super.onRemoved();
-                Context closing = interior, dest = parentWorld; String key = registeredKey;
-                interior = null; view = null; innerPlayer = null; fbo = null; registeredKey = null;
+                Context closing = interior, dest = parentWorld;
+                String key = registeredKey;
+                interior = null; view = null; innerPlayer = null; registeredKey = null;
                 active.remove(this, true);
                 if(closing == null) return;
+
                 Runnable cleanup = () -> {
-                    if(WorldFocus.isFocused(closing)){
+                    //Exit focus before closing if the player is inside this bunker or any nested child of it.
+                    if(WorldFocus.isFocused(closing) || focusChain.contains(closing)){
                         Context target = isFocusable(dest) ? dest : null;
                         WorldFocus.set(target);
                         if(target == null && Vars.player != null && !Vars.player.isAdded()) Vars.player.add();
@@ -629,6 +808,7 @@ public class BunkerMod extends Mod{
                 if(Context.current() != null) postHost(cleanup); else cleanup.run();
             }
 
+            //Hierarchical WorldStore key: "pos" on host, "parentKey/pos" when nested.
             String makeStoreKey(){
                 BunkerBuild pb = parentWorld == null ? null : findBuild(parentWorld);
                 String base = parentWorld == null ? String.valueOf(pos())
@@ -665,7 +845,7 @@ Key `Context.Config` options:
 | `broadcast` | Drops packets | Server-side receiver `(packet, reliable, except)` for packets broadcast while this world is installed. |
 
 Lifecycle rules:
-- **Execution:** `run(Runnable)` and `get(Prov)` enter the world and restore the previous scope on exit. `update(float delta)` steps one frame in delta ticks (static or paused worlds don't need `update` called). `tryRun` and `tryUpdate` return `false` without entering if pending async work would block.
+- **Execution:** `run(Runnable)` and `get(Prov)` enter the world and restore the previous scope on exit. `update(float delta)` steps one frame in delta ticks (static or paused worlds don't need `update` called). `tryRun` and `tryUpdate` return `false` without entering if pending async work would block. Prefer stepping child worlds from `Trigger.update` or `Trigger.afterGameUpdate` rather than inside `Building.updateTile()` or `Unit.update()`, where host `AsyncCore` futures are still in flight (which causes `tryUpdate` to drop ticks on slower devices).
 - **Disposal:** `Lifetime` (usable with `try-with-resources`) and `world.own(Disposable)` release host-owned resources in reverse registration order, interleaved with `world.onDispose(Runnable)` (which runs inside the world after workers stop and before entities, timers, and events clear). Call `dispose()` or `close()` from the host when no child context is active, or `closeLater()` from inside a child callback to defer teardown to the next clean host boundary.
 - **Failure safety:** if construction throws partway through, Seam rolls the partial world back at the enclosing host boundary. If exit capture fails, Seam marks that context unusable; if restoring host state fails, Seam locks further entry so corrupted globals cannot leak.
 - **Global hooks:** `Context.onBeforeCreate(Runnable)`, `Context.onCreate(before, after)`, and `Context.inheritChunks(filter)` let libraries hook every new context; each returns a `Disposable` handle.
